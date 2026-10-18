@@ -44,7 +44,8 @@ h2{font-size:13px;margin:0 0 10px;color:var(--muted);letter-spacing:.08em;font-w
 .status.silent{background:var(--silence);color:var(--silence-fg);border-color:var(--silence)}
 .status.silent .chip{display:none}
 .status-main{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}
-.phase{display:flex;align-items:center;gap:10px;font-weight:700;font-size:20px}
+.phase{display:flex;align-items:center;gap:10px;font-weight:700;font-size:20px;flex-wrap:wrap}
+.ptime{font-variant-numeric:tabular-nums;font-weight:600;opacity:.85;min-width:4.5em}
 .chip{display:inline-block;width:12px;height:12px;border-radius:3px;background:var(--muted)}
 .phase[data-p="audible"] .chip{background:var(--ok)}
 @media (prefers-reduced-motion:reduce){.status{transition:none}}
@@ -101,7 +102,7 @@ th{color:var(--muted);font-weight:600;position:sticky;top:0;background:var(--sur
 
   <div class="status" id="status">
     <div class="status-main">
-      <div class="phase" id="phase" data-p="idle"><span class="chip"></span><span class="dot" id="dot" hidden></span><span id="phaseText">待機中</span></div>
+      <div class="phase" id="phase" data-p="idle"><span class="chip"></span><span class="dot" id="dot" hidden></span><span id="phaseText">待機中</span><span class="ptime" id="ptime" hidden></span></div>
       <div class="now" id="nowTitle">下の「動画リスト」にYouTubeのURLを追加してください</div>
     </div>
     <div class="row">
@@ -195,10 +196,12 @@ var JLABEL={early:'脳内が先行',match:'一致',late:'脳内が遅れ',lost:'
 if(location.protocol==='file:') $('fileWarn').hidden=false;
 
 /* ---------- settings ---------- */
-var DEF={v:3,audMin:6,audMax:15,muteMin:2,muteMax:4,fadeOut:0.8,fadeIn:0.3,intro:30,showPlayer:true,floorOn:false,floorLv:4,fadeOutQ:0.7,fadeInQ:0.7,adaptive:false,autoNext:true,k:1};
+var DEF={v:4,audMin:6,audMax:15,muteMin:2,muteMax:4,fadeOut:0.8,fadeIn:0.3,intro:30,showPlayer:true,floorOn:false,floorLv:4,fadeOutQ:0.7,fadeInQ:0.7,adaptive:true,autoNext:true,k:1};
 var saved=store.get('imt.cfg',{});
 var oldV=saved.v||1;
-if(oldV<3){delete saved.muteMin;delete saved.muteMax;delete saved.k;saved.v=3}
+if(oldV<3){delete saved.muteMin;delete saved.muteMax;delete saved.k}
+if(oldV<4){saved.adaptive=true;saved.k=1}   // adaptive mode on by default from v4
+saved.v=4;
 var cfg=Object.assign({},DEF,saved);
 ['audMin','audMax','muteMin','muteMax','fadeOut','fadeIn','intro'].forEach(function(id){
   $(id).value=cfg[id];
@@ -351,13 +354,25 @@ function onErr(e){
 }
 
 /* ---------- training engine (scheduled on video time, not wall clock) ---------- */
-var S={floor:0,training:false,phase:'idle',next:null,lastT:null,lastWall:0,muteStart:0,fadeStart:0,baseVol:100,pending:null};
+var S={phaseT0:0,shown:'',floor:0,training:false,phase:'idle',next:null,lastT:null,lastWall:0,muteStart:0,fadeStart:0,baseVol:100,pending:null};
 var trials=store.get('imt.trials',[]);
 var timer=null;
 
 function setPhase(p,text){
   $('phase').dataset.p=p;$('phaseText').textContent=text;
-  var silent=p==='muted'; $('status').classList.toggle('silent',silent); $('dot').hidden=!silent;
+  var gap=p==='fadeout'||p==='muted'||p==='fadein';
+  $('status').classList.toggle('silent',gap); $('dot').hidden=p!=='muted';
+  $('ptime').hidden=!gap; S.shown='';
+}
+function gapLabel(){return S.floor>0?'微弱音 — 頭の中で続けて':'無音 — 頭の中で続けて'}
+function enterGapPhase(p,t){                 // fadeout / muted / fadein, each with its own elapsed timer
+  S.phase=p; S.phaseT0=t;
+  setPhase(p,p==='fadeout'?'フェードアウト':p==='fadein'?'フェードイン':gapLabel());
+  showTime(t);
+}
+function showTime(t){
+  var txt=Math.max(0,t-S.phaseT0).toFixed(1)+' 秒';
+  if(txt!==S.shown){$('ptime').textContent=txt;S.shown=txt}
 }
 function renderNow(){$('nowTitle').textContent=cur>=0?('♪ '+(list[cur].title||list[cur].id)):'下の「動画リスト」にYouTubeのURLを追加してください'}
 function setPhaseText(t){$('phaseText').textContent=t}
@@ -420,35 +435,37 @@ function tick(){
     }
   }else if(S.phase==='fadeout'){
     var x=fo()>0?(t-S.fadeStart)/fo():1;
-    if(x>=1){ if(S.floor>0) setGain(S.floor); else player.mute(); S.phase='muted'; }
+    if(x>=1){ if(S.floor>0) setGain(S.floor); else player.mute(); enterGapPhase('muted',t); }
     else setGain(1-(1-S.floor)*ease(x));
   }else if(S.phase==='muted'){
     if(t>=S.next) beginFadeIn(t);
   }else if(S.phase==='fadein'){
     var y=fi()>0?(t-S.fadeStart)/fi():1;
-    if(y>=1){ setGain(1); S.phase='audible'; S.next=planNext(t); }
+    if(y>=1){ setGain(1); S.phase='audible'; S.next=planNext(t); setPhase('audible','再生中'); }
     else setGain(S.floor+(1-S.floor)*ease(y));
   }
+  if(inGap()) showTime(t);
 }
 function beginMute(t,m){
   if(S.pending) record('none');
   try{var v=player.getVolume(); if(v>0) S.baseVol=v;}catch(e){}
   S.floor=floorNow();                        // 0 = full mute, otherwise the quiet level kept during the gap
-  S.phase='fadeout'; S.muteStart=t; S.fadeStart=t;
+  S.muteStart=t; S.fadeStart=t;
   S.next=t+fo()+m;                    // the quiet part lasts m seconds
-  if(fo()<=0){ if(S.floor>0) setGain(S.floor); else player.mute(); S.phase='muted'; }
-  setPhase('muted',S.floor>0?'微弱音 — 頭の中で続けて':'無音 — 頭の中で続けて');
+  if(fo()<=0){ if(S.floor>0) setGain(S.floor); else player.mute(); enterGapPhase('muted',t); }
+  else enterGapPhase('fadeout',t);
   $('judge').classList.remove('on'); $('judgeHint').classList.remove('on');
   $('judgeHint').textContent='音が戻ったら判定します。';
 }
 function beginFadeIn(t){
-  if(fi()>0){ setGain(S.floor); player.unMute(); S.phase='fadein'; S.fadeStart=t; }
+  var fading=fi()>0;
+  if(fading){ setGain(S.floor); player.unMute(); S.fadeStart=t; }
   else { setGain(1); player.unMute(); S.phase='audible'; S.next=planNext(t); }
   // gap length = from the start of the fade-out to the start of the fade-in
   S.pending={at:S.muteStart,len:t-S.muteStart,lv:Math.round(S.floor*100),vid:cur>=0?list[cur].id:'',title:cur>=0?(list[cur].title||list[cur].id):''};
   $('judge').classList.add('on'); $('judgeHint').classList.add('on');
   $('judgeHint').textContent='今の '+S.pending.len.toFixed(1)+' 秒の無音はどうでしたか？';
-  setPhase('audible','再生中');
+  if(fading) enterGapPhase('fadein',t); else setPhase('audible','再生中');
 }
 function endMute(){                          // abort a gap (seek, stop, song end): restore sound at once
   setGain(1); player.unMute();
