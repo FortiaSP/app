@@ -58,8 +58,12 @@ footer{flex:none;display:flex;align-items:center;gap:13px;min-height:72px}
 #rec:active{transform:scale(.96)}
 #rec i{display:block;width:52px;height:52px;border-radius:50%;background:#f43b3b;transition:all .15s}
 #rec.on i{width:28px;height:28px;border-radius:7px}
-#sheet{position:fixed;inset:0;background:#46536566;display:none;align-items:flex-end;justify-content:center;z-index:5}
-#sheet.show{display:flex}
+#sheet,#saveSheet{position:fixed;inset:0;background:#46536566;display:none;align-items:flex-end;justify-content:center;z-index:5}
+#sheet.show,#saveSheet.show{display:flex}
+.saveBtn{display:block;width:100%;margin-top:12px;text-align:left}
+.saveBtn small{display:block;font-weight:400;font-size:12px;color:var(--sub);margin-top:2px}
+.saveBtn:disabled{opacity:.5}
+#saveMsg{font-size:12px;color:var(--ink);min-height:18px;margin-top:10px}
 .panel{width:100%;max-width:560px;background:var(--bg);border-radius:22px 22px 0 0;
   padding:20px 20px calc(env(safe-area-inset-bottom) + 20px)}
 .panel h2{font-size:17px;margin-bottom:12px}
@@ -110,7 +114,10 @@ footer{flex:none;display:flex;align-items:center;gap:13px;min-height:72px}
     <button class="round" id="play" aria-label="再生" disabled>
       <svg viewBox="0 0 24 24"><path id="playIcon" d="M8 5v14l11-7z"/></svg>
     </button>
-    <div class="stat"><div id="msg">赤いボタンで開始します</div><div id="time">00:00 / 30:00</div></div>
+    <button class="round" id="save" aria-label="保存" disabled>
+      <svg viewBox="0 0 24 24"><path d="M11 4h2v9.200l3.300-3.300 1.400 1.400L12 17l-5.700-5.700 1.400-1.400L11 13.200zM5 18.500h14v2H5z"/></svg>
+    </button>
+    <div class="stat"><div id="msg">赤いボタンで開始します</div><div id="time">00:00 / 10:00</div></div>
     <button id="rec" aria-label="開始"><i></i></button>
   </footer>
 </div>
@@ -134,6 +141,16 @@ footer{flex:none;display:flex;align-items:center;gap:13px;min-height:72px}
       <button class="plain" id="clear">記録を消去</button>
       <button class="plain" id="closeSheet">閉じる</button>
     </div>
+  </div>
+</div>
+
+<div id="saveSheet">
+  <div class="panel">
+    <h2>保存</h2>
+    <button class="plain saveBtn" id="saveWav">音声（WAV）<small id="wavInfo"></small></button>
+    <button class="plain saveBtn" id="savePng">軌跡画像（PNG）<small>記録全体を1枚にします</small></button>
+    <div id="saveMsg"></div>
+    <div class="btns"><button class="plain" id="closeSave">閉じる</button></div>
   </div>
 </div>
 
@@ -230,7 +247,7 @@ PitchDSP.prototype.smooth=function(m){
 /*DSP_END*/
 
 // 記録データ。添字1つが15ms。状態 0:隙間 1:発声 2:短い途切れの連結
-var FRAME_SEC=HOP/RATE, MAX_PTS=Math.round(1800/FRAME_SEC), WIN_PTS=8/FRAME_SEC;
+var FRAME_SEC=HOP/RATE, MAX_PTS=Math.round(600/FRAME_SEC), WIN_PTS=8/FRAME_SEC;
 var BRIDGE=10, GAP=20, ONSET=3, CHUNK=RATE*60;
 var trace=new Float32Array(MAX_PTS), kind=new Uint8Array(MAX_PTS), chunks=[], n=0;
 var trailing=0, broken=true, inVoice=false, pend=[], cur=null, lastDb=-120;
@@ -300,7 +317,7 @@ function onFrame(m,a,db){
   }else{
     inVoice=false; cur=null; coast(f);
   }
-  if(n>=MAX_PTS&&state==='listen'){stopListening(); say('記録が上限の30分に達しました。設定から消去できます');}
+  if(n>=MAX_PTS&&state==='listen'){stopListening(); say('記録が上限の10分に達しました。設定から消去できます');}
   dirty=true;
 }
 var dsp=new PitchDSP(onFrame);
@@ -449,7 +466,8 @@ function setPlayIcon(on){
 }
 function updateButtons(){
   $('play').disabled=state!=='idle'||n===0;
-  $('time').textContent=fmt(n*FRAME_SEC)+' / 30:00';
+  $('save').disabled=state!=='idle'||n===0;
+  $('time').textContent=fmt(n*FRAME_SEC)+' / 10:00';
 }
 function fmt(s){s=Math.floor(s);return ('0'+Math.floor(s/60)).slice(-2)+':'+('0'+s%60).slice(-2);}
 
@@ -546,7 +564,7 @@ function updateCard(){
     box.classList.add('idle'); $('gDot').style.opacity=.25;
     if($('msg').textContent==='検知中') say('声を待っています');
   }
-  $('time').textContent=fmt(n*FRAME_SEC)+' / 30:00';
+  $('time').textContent=fmt(n*FRAME_SEC)+' / 10:00';
   if($('sheet').classList.contains('show')){
     var thr=dsp.thrDb, pct=function(db){return Math.max(0,Math.min(100,(db+80)/80*100));};
     $('mFill').style.width=pct(lastDb)+'%'; $('mThr').style.left=pct(thr)+'%';
@@ -660,6 +678,95 @@ $('rec').addEventListener('click',function(){
 $('play').addEventListener('click',function(){
   if(pb){stopPlay(); return;}
   startPlay(Math.floor(follow?Math.max(0,n-WIN_PTS):viewEnd-WIN_PTS));
+});
+
+// 保存
+function stamp(){
+  var d=new Date(), p=function(v){return ('0'+v).slice(-2);};
+  return 'PitchTrace_'+d.getFullYear()+p(d.getMonth()+1)+p(d.getDate())+'_'+p(d.getHours())+p(d.getMinutes());
+}
+function download(blob,name){
+  var url=URL.createObjectURL(blob), a=document.createElement('a');
+  a.href=url; a.download=name; a.style.display='none';
+  document.body.appendChild(a); a.click(); document.body.removeChild(a);
+  setTimeout(function(){URL.revokeObjectURL(url);},60000);
+}
+function wavBlob(){
+  var len=n*HOP, head=new DataView(new ArrayBuffer(44)), parts=[head.buffer], left=len, c=0;
+  function tag(o,t){for(var i=0;i<4;i++) head.setUint8(o+i,t.charCodeAt(i));}
+  tag(0,'RIFF'); head.setUint32(4,36+len*2,true); tag(8,'WAVE'); tag(12,'fmt ');
+  head.setUint32(16,16,true); head.setUint16(20,1,true); head.setUint16(22,1,true);
+  head.setUint32(24,RATE,true); head.setUint32(28,RATE*2,true); head.setUint16(32,2,true); head.setUint16(34,16,true);
+  tag(36,'data'); head.setUint32(40,len*2,true);
+  while(left>0){
+    var m=Math.min(left,CHUNK);
+    parts.push(chunks[c]?chunks[c].subarray(0,m):new Int16Array(m));
+    left-=m; c++;
+  }
+  return new Blob(parts,{type:'audio/wav'});
+}
+function traceCanvas(){
+  var lo=999, hi=-999, i;
+  for(i=0;i<n;i++) if(kind[i]===1){if(trace[i]<lo)lo=trace[i]; if(trace[i]>hi)hi=trace[i];}
+  if(hi<0) return null;
+  lo=Math.max(MIDI_LOW,Math.floor(lo)-1); hi=Math.min(MIDI_HIGH,Math.ceil(hi)+1);
+  var SEM=30, PAD=24, L=52, MAXW=7400, plot=MAXW-L-PAD;
+  var sec=n*FRAME_SEC, pps=Math.min(330/8,plot/sec), cw=Math.max(600,Math.ceil(sec*pps)+L+PAD), ch=(hi-lo)*SEM+PAD*2;
+  var k=Math.min(2,MAXW/cw,Math.sqrt(16e6/(cw*ch)));
+  var c=document.createElement('canvas'); c.width=Math.round(cw*k); c.height=Math.round(ch*k);
+  var p=c.getContext('2d');
+  if(!p) return null;
+  p.scale(k,k); p.fillStyle='#e0e5ec'; p.fillRect(0,0,cw,ch);
+  function X(j){return L+j*FRAME_SEC*pps;}
+  function Y(m){return PAD+(hi-m)*SEM;}
+  var m,y,nat,isC,x;
+  for(m=lo;m<=hi;m++){
+    y=Math.round(Y(m))+.5; nat=isNat(m); isC=m%12===0;
+    p.strokeStyle=isC?'#7f9db0':nat?'#aebace':'#c6cfdb'; p.lineWidth=isC?1.4:1;
+    p.beginPath(); p.moveTo(L,y); p.lineTo(cw,y); p.stroke();
+  }
+  p.textAlign='right'; p.textBaseline='middle';
+  // 横に長い画像でも音名を読めるよう、目盛りを一定間隔で繰り返す
+  for(x=L-7;x<cw;x+=1500){
+    for(m=lo;m<=hi;m++){
+      nat=isNat(m); isC=m%12===0;
+      p.font=(isC?'800 ':nat?'700 ':'500 ')+'13px -apple-system,sans-serif';
+      p.fillStyle=isC?'#2f8f5a':nat?'#55667c':'#94a1b3';
+      p.fillText(NAMES[m%12]+(Math.floor(m/12)-1),x,Y(m));
+    }
+  }
+  p.lineCap='round'; p.lineJoin='round';
+  for(i=1;i<n;i++){
+    if(!kind[i-1]||!kind[i]) continue;
+    if(kind[i-1]===2||kind[i]===2){p.strokeStyle='#a7b2c1'; p.lineWidth=2;}
+    else{p.strokeStyle=COLORS[colorOf(trace[i])]; p.lineWidth=3.2;}
+    p.beginPath(); p.moveTo(X(i-1),Y(trace[i-1])); p.lineTo(X(i),Y(trace[i])); p.stroke();
+  }
+  return c;
+}
+$('save').addEventListener('click',function(){
+  if(state!=='idle'||n===0) return;
+  $('wavInfo').textContent=fmt(n*FRAME_SEC)+'・約'+(n*HOP*2/1048576).toFixed(1)+' MB';
+  $('saveMsg').textContent=''; $('saveSheet').classList.add('show');
+});
+$('closeSave').addEventListener('click',function(){$('saveSheet').classList.remove('show');});
+$('saveSheet').addEventListener('click',function(e){if(e.target===this) this.classList.remove('show');});
+$('saveWav').addEventListener('click',function(){
+  try{download(wavBlob(),stamp()+'.wav'); $('saveMsg').textContent='WAVを保存しました';}
+  catch(e){$('saveMsg').textContent='WAVを保存できませんでした';}
+});
+$('savePng').addEventListener('click',function(){
+  var btn=this, name=stamp()+'.png', fail=function(){btn.disabled=false; $('saveMsg').textContent='画像を保存できませんでした';};
+  btn.disabled=true; $('saveMsg').textContent='画像を作成しています…';
+  setTimeout(function(){
+    var c;
+    try{c=traceCanvas();}catch(e){c=null;}
+    if(!c){fail(); return;}
+    c.toBlob(function(b){
+      if(!b){fail(); return;}
+      download(b,name); btn.disabled=false; $('saveMsg').textContent='画像を保存しました';
+    },'image/png');
+  },30);
 });
 
 // 設定
