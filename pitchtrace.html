@@ -72,6 +72,8 @@ footer{flex:none;display:flex;align-items:center;gap:13px;min-height:72px}
 .stepper{display:flex;align-items:center;gap:8px;flex:none}
 .stepper b{min-width:62px;text-align:center;font-variant-numeric:tabular-nums}
 .stepper .round{width:40px;height:40px;font-size:20px;font-weight:700}
+.panel{max-height:92vh;overflow-y:auto}
+.row{padding:8px 0}
 #meter{position:relative;height:10px;border-radius:5px;background:#cbd3de;overflow:hidden;margin:8px 0 2px}
 #mFill{position:absolute;left:0;top:0;bottom:0;width:0;background:var(--accent)}
 #mThr{position:absolute;top:0;bottom:0;width:2px;background:var(--red)}
@@ -129,6 +131,14 @@ footer{flex:none;display:flex;align-items:center;gap:13px;min-height:72px}
       <div>基準ピッチ A4<small>変更後の入力から適用します</small></div>
       <div class="stepper"><button class="round" id="a4Down" aria-label="下げる">−</button><b id="a4Val">440 Hz</b><button class="round" id="a4Up" aria-label="上げる">+</button></div>
     </div>
+    <div class="row">
+      <div>表示レンジ 下限<small>これより低い音は1オクターブ上げて表示</small></div>
+      <div class="stepper"><button class="round" id="loDown" aria-label="下げる">−</button><b id="loVal">C2</b><button class="round" id="loUp" aria-label="上げる">+</button></div>
+    </div>
+    <div class="row">
+      <div>表示レンジ 上限<small>これより高い音は1オクターブ下げて表示</small></div>
+      <div class="stepper"><button class="round" id="hiDown" aria-label="下げる">−</button><b id="hiVal">C5</b><button class="round" id="hiUp" aria-label="上げる">+</button></div>
+    </div>
     <div class="row" style="display:block">
       <div style="display:flex;align-items:center;justify-content:space-between;gap:12px">
         <div>入力感度<small>周囲の音に反応するときは下げます</small></div>
@@ -159,17 +169,18 @@ footer{flex:none;display:flex;align-items:center;gap:13px;min-height:72px}
 'use strict';
 
 /*DSP_START*/
-var RATE=16000, HOP=240, WIN=640, TAU_MAX=290, TAU_MIN=13, MIDI_LOW=36, MIDI_HIGH=72;
+var RATE=16000, HOP=240, WIN=640, TAU_MAX=290, TAU_MIN=13, MIDI_LOW=36, MIDI_HIGH=72, OCT_HOLD=25, OCT_FORGET=40;
 
 function PitchDSP(onFrame){
   this.onFrame=onFrame; this.a4=440; this.thrDb=-48; this.inRate=48000;
   this.size=4096; this.ring=new Float32Array(this.size); this.pos=0; this.total=0; this.sinceHop=0;
   this.t=0; this.prev=0; this.buf=new Float32Array(WIN+TAU_MAX+1); this.d=new Float32Array(TAU_MAX+2);
   this.m1=null; this.m2=null; this.y=null; this.lastF=0; this.lastAge=999;
+  this.lo=MIDI_LOW; this.hi=MIDI_HIGH; this.onRevise=null; this.ref=null; this.run=0; this.gapAge=0;
 }
 PitchDSP.prototype.reset=function(){
   this.t=0; this.prev=0; this.pos=0; this.total=0; this.sinceHop=0; this.ring.fill(0);
-  this.m1=this.m2=this.y=null; this.lastF=0; this.lastAge=999;
+  this.m1=this.m2=this.y=null; this.lastF=0; this.lastAge=999; this.ref=null; this.run=0; this.gapAge=0;
 };
 PitchDSP.prototype.push=function(inp){
   var step=this.inRate/RATE;
@@ -198,6 +209,8 @@ PitchDSP.prototype.analyze=function(){
     }
   }
   if(midi!==null){this.lastAge=0;} else {this.lastAge++;}
+  if(midi!==null) midi=this.fold(midi);
+  midi=this.octFix(midi);
   var out=this.smooth(midi);
   // 解析窓の中央に合わせて音声を切り出し、軌跡と録音の時刻を揃える
   var a=new Int16Array(HOP), o=N/2-HOP/2|0;
@@ -212,29 +225,69 @@ PitchDSP.prototype.yin=function(x){
     for(j=0;j<W;j++){var e=x[j]-x[j+tau]; s+=e*e;}
     run+=s; d[tau]=run>0?s*tau/run:1;
   }
-  var best=-1, min=9, mt=-1;
+  var best=-1, gmin=9, tau;
   for(tau=TAU_MIN;tau<n;tau++){
-    if(d[tau]<min && d[tau]<=d[tau-1] && d[tau]<=d[tau+1]){min=d[tau];mt=tau;}
-    if(best<0 && d[tau]<.15){
+    if(d[tau]<.15){
       while(tau+1<n && d[tau+1]<d[tau]) tau++;
       best=tau; break;
     }
+    if(d[tau]<gmin) gmin=d[tau];
   }
-  if(best<0){ if(mt>0 && min<.3) best=mt; else return 0; }
-  // 直前の音から大きく飛んだ場合はオクターブ誤認を疑い、近い周期の谷を優先する
-  if(this.lastF>0 && this.lastAge<14){
-    var exp=RATE/this.lastF, ratio=exp/best;
-    if(ratio>1.6||ratio<.62){
-      var lo=Math.max(TAU_MIN,Math.floor(exp*.94)), hi=Math.min(n-1,Math.ceil(exp*1.06)), bt=-1, bv=9;
-      for(tau=lo;tau<=hi;tau++) if(d[tau]<bv && d[tau]<=d[tau-1] && d[tau]<=d[tau+1]){bv=d[tau];bt=tau;}
-      if(bt>0 && bv<Math.max(.3,d[best]+.12)) best=bt;
+  if(best<0){
+    for(tau=n-1;tau>=TAU_MIN;tau--) if(d[tau]<gmin) gmin=d[tau];
+    if(gmin>=.3) return 0;
+    // 周期の倍数の谷ほど深く出やすいので、最小値に近い谷のうち最も短い周期を採る
+    var lim=Math.min(.3,gmin+.1);
+    for(tau=TAU_MIN;tau<n;tau++){
+      if(d[tau]<=lim && d[tau]<=d[tau-1] && d[tau]<=d[tau+1]){best=tau; break;}
     }
+    if(best<0) return 0;
+  }
+  // 半分の周期にも同程度の谷があれば、そちらが本来の周期（1オクターブ下への誤検出を防ぐ）
+  var h=best/2;
+  if(h>=TAU_MIN+1){
+    var lo=Math.floor(h*.96), hi=Math.ceil(h*1.04), ht=-1, hv=9;
+    for(tau=Math.max(TAU_MIN,lo);tau<=hi;tau++) if(d[tau]<hv && d[tau]<=d[tau-1] && d[tau]<=d[tau+1]){hv=d[tau];ht=tau;}
+    if(ht>0 && hv<.25 && hv<d[best]+.06) best=ht;
   }
   var a=d[best-1], b=d[best], c=d[best+1], den=a-2*b+c, sh=den>1e-9?.5*(a-c)/den:0;
   if(sh>1||sh<-1) sh=0;
   var f=RATE/(best+sh);
   this.lastF=f;
   return f;
+};
+PitchDSP.prototype.fold=function(m){
+  while(m<this.lo-.5) m+=12;
+  while(m>this.hi+.5) m-=12;
+  return m;
+};
+// 直前の音からちょうど1オクターブ前後に飛んだ音は元の高さに戻す。
+// OCT_HOLDフレーム続いたら本当の跳躍とみなし、戻していた分も遡って直す
+PitchDSP.prototype.octFix=function(m){
+  if(m===null){
+    if(++this.gapAge>OCT_FORGET){this.ref=null; this.run=0;}
+    return null;
+  }
+  this.gapAge=0;
+  if(this.ref===null){this.ref=m; this.run=0; return m;}
+  var dv=m-this.ref, k=Math.round(dv/12);
+  if(k!==0 && Math.abs(dv-12*k)<.7){
+    var t=m-12*k;
+    if(t<this.lo-.5||t>this.hi+.5){this.ref=m; this.run=0; return m;}
+    if(++this.run>=OCT_HOLD){
+      var back=this.run-1, sh=12*k;
+      this.run=0; this.ref=m;
+      if(this.m1!==null) this.m1+=sh;
+      if(this.m2!==null) this.m2+=sh;
+      if(this.y!==null) this.y+=sh;
+      if(this.onRevise) this.onRevise(back,sh);
+      return m;
+    }
+    this.ref=t;
+    return t;
+  }
+  this.run=0; this.ref=m;
+  return m;
 };
 PitchDSP.prototype.smooth=function(m){
   var a=this.m2, b=this.m1; this.m2=b; this.m1=m;
@@ -321,6 +374,11 @@ function onFrame(m,a,db){
   dirty=true;
 }
 var dsp=new PitchDSP(onFrame);
+dsp.onRevise=function(cnt,sh){
+  for(var j=pend.length-1;j>=0&&cnt>0;j--,cnt--) if(pend[j].m!==null) pend[j].m+=sh;
+  for(var i=n-1;i>=0&&cnt>0&&kind[i]===1;i--,cnt--) trace[i]+=sh;
+  dirty=true;
+};
 
 // マイク入力
 var state='idle', ctx=null, stream=null, node=null, wake=null, lastBlock=0, keep=[];
@@ -508,6 +566,9 @@ function draw(){
     g.fillStyle='rgba(47,191,58,.13)';
     g.fillRect(GUTTER,yOf(near+.25),W-GUTTER,s*.5);
   }
+  g.fillStyle='rgba(68,84,106,.07)';
+  if(cfg.hi<MIDI_HIGH){var yh=yOf(cfg.hi+.5); if(yh>0) g.fillRect(GUTTER,0,W-GUTTER,yh);}
+  if(cfg.lo>MIDI_LOW){var yl=yOf(cfg.lo-.5); if(yl<H) g.fillRect(GUTTER,yl,W-GUTTER,H-yl);}
   g.textAlign='right'; g.textBaseline='middle';
   for(m=fromM;m<=toM;m++){
     var y=Math.round(yOf(m))+.5, nat=isNat(m), isC=m%12===0;
@@ -770,16 +831,26 @@ $('savePng').addEventListener('click',function(){
 });
 
 // 設定
-var cfg={a4:440,sens:6};
-try{var sv=JSON.parse(localStorage.getItem('pitchtrace')||'{}'); if(sv.a4) cfg.a4=sv.a4; if(sv.sens) cfg.sens=sv.sens;}catch(e){}
+var cfg={a4:440,sens:6,lo:MIDI_LOW,hi:MIDI_HIGH};
+try{var sv=JSON.parse(localStorage.getItem('pitchtrace')||'{}'); if(sv.a4) cfg.a4=sv.a4; if(sv.sens) cfg.sens=sv.sens; if(sv.lo&&sv.hi&&sv.hi-sv.lo>=12){cfg.lo=Math.max(MIDI_LOW,sv.lo); cfg.hi=Math.min(MIDI_HIGH,sv.hi);}}catch(e){}
 function applyCfg(){
   dsp.a4=cfg.a4; dsp.thrDb=-30-(cfg.sens-1)*3.6;
+  dsp.lo=cfg.lo; dsp.hi=cfg.hi;
+  $('loVal').textContent=noteName(cfg.lo); $('hiVal').textContent=noteName(cfg.hi);
+  $('loDown').disabled=cfg.lo<=MIDI_LOW; $('loUp').disabled=cfg.hi-cfg.lo<=12;
+  $('hiUp').disabled=cfg.hi>=MIDI_HIGH; $('hiDown').disabled=cfg.hi-cfg.lo<=12;
+  dirty=true;
   $('a4Val').textContent=cfg.a4+' Hz'; $('sensVal').textContent=cfg.sens;
   $('mThr').style.left=((dsp.thrDb+80)/80*100)+'%';
   try{localStorage.setItem('pitchtrace',JSON.stringify(cfg));}catch(e){}
 }
 function bump(id,key,d,lo,hi){$(id).addEventListener('click',function(){cfg[key]=Math.max(lo,Math.min(hi,cfg[key]+d)); applyCfg();});}
 bump('a4Down','a4',-1,430,450); bump('a4Up','a4',1,430,450);
+function noteName(m){return NAMES[m%12]+(Math.floor(m/12)-1);}
+$('loDown').addEventListener('click',function(){cfg.lo=Math.max(MIDI_LOW,cfg.lo-1); applyCfg();});
+$('loUp').addEventListener('click',function(){cfg.lo=Math.min(cfg.hi-12,cfg.lo+1); applyCfg();});
+$('hiDown').addEventListener('click',function(){cfg.hi=Math.max(cfg.lo+12,cfg.hi-1); applyCfg();});
+$('hiUp').addEventListener('click',function(){cfg.hi=Math.min(MIDI_HIGH,cfg.hi+1); applyCfg();});
 bump('sensDown','sens',-1,1,10); bump('sensUp','sens',1,1,10);
 $('gear').addEventListener('click',function(){$('sheet').classList.add('show');});
 $('closeSheet').addEventListener('click',function(){$('sheet').classList.remove('show');});
